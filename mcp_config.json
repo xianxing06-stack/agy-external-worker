@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "dsh": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/dsh-worker.mjs"
+      ],
+      "env": {
+        "DSH_PROFILE": "headless"
+      }
+    },
+    "opencode": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/opencode-worker.mjs"
+      ]
+    }
+  }
+}

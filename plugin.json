@@ -1,0 +1,17 @@
+{
+  "name": "agy-external-worker",
+  "displayName": "External Worker (DSH & OpenCode)",
+  "version": "1.0.0",
+  "author": {
+    "name": "xianxing06-stack",
+    "url": "https://github.com/xianxing06-stack"
+  },
+  "homepage": "https://github.com/xianxing06-stack/agy-external-worker",
+  "repository": "https://github.com/xianxing06-stack/agy-external-worker",
+  "description": "Fallback-only external coding worker bundle for Antigravity. Delegates code edits to DeepSeek Harness (DSH, primary) or OpenCode CLI (secondary) only when native Executors hit quota/rate limits or when explicitly requested.",
+  "suggestedPrompts": [
+    "DSH Worker を使ってこのリポジトリのバグを修正し、テストを実行して",
+    "Claude/GPT 枠が切れたので外部 Worker にリファクタリングを委譲して",
+    "OpenCode Worker を使ってテストカバレッジを追加して"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "name": "agy-external-worker",
+  "version": "1.0.0",
+  "description": "Antigravity plugin bundling DeepSeek Harness (DSH, primary) and OpenCode CLI (secondary) as fallback external coding workers over MCP.",
+  "type": "module",
+  "license": "MIT",
+  "author": "xianxing06-stack",
+  "homepage": "https://github.com/xianxing06-stack/agy-external-worker#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xianxing06-stack/agy-external-worker.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agy-external-worker": "scripts/setup.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "doctor": "node scripts/setup.mjs --doctor",
+    "setup": "node scripts/setup.mjs",
+    "test": "node --test test/smoke.test.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.20.0",
+    "esbuild": "^0.25.0",
+    "zod": "^3.25.0"
+  }
+}
