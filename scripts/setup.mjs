@@ -77,7 +77,17 @@ function findOpencode() {
   const local = IS_WIN
     ? [path.join(HOME, ".local", "bin", "opencode.exe"), path.join(HOME, ".opencode", "bin", "opencode.exe")]
     : [path.join(HOME, ".local", "bin", "opencode"), path.join(HOME, ".opencode", "bin", "opencode")];
-  return local.find((p) => fs.existsSync(p)) || findInPath(IS_WIN ? ["opencode.exe"] : ["opencode"]);
+  const direct = local.find((p) => fs.existsSync(p)) || findInPath(IS_WIN ? ["opencode.exe"] : ["opencode"]);
+  if (direct || !IS_WIN) return direct;
+
+  const relExe = path.join("node_modules", "opencode-ai", "bin", "opencode.exe");
+  const ocCmd = findInPath(["opencode.cmd"]);
+  const npmCandidates = [
+    ...(ocCmd ? [path.join(path.dirname(ocCmd), relExe)] : []),
+    ...(process.env.APPDATA ? [path.join(process.env.APPDATA, "npm", relExe)] : []),
+    path.join(path.dirname(process.execPath), relExe),
+  ];
+  return npmCandidates.find((p) => fs.existsSync(p)) || null;
 }
 
 const hasEnabledCredentials = (yaml) =>

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildModelPatchYaml, parseDshOutput } from "../src/dsh-worker.js";
-import { parseOpencodeOutput } from "../src/opencode-worker.js";
+import { parseOpencodeOutput, resolveOpencodeBin } from "../src/opencode-worker.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -53,6 +53,61 @@ test("NDJSON parsers extract session IDs and truncate summaries to 1500 chars", 
   const ocParsed = parseOpencodeOutput(ocNdjson);
   assert.equal(ocParsed.sessionId, "ses_123");
   assert.equal(ocParsed.summary, "OK_日本語");
+});
+
+test("resolveOpencodeBin resolves Windows npm global opencode-ai binary and OPENCODE_BIN", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ext-oc-bin-"));
+  try {
+    const emptyHome = path.join(tmp, "home");
+    const npmDir = path.join(tmp, "npm");
+    const appDataDir = path.join(tmp, "appdata");
+    const npmExe = path.join(npmDir, "node_modules", "opencode-ai", "bin", "opencode.exe");
+    const appDataExe = path.join(appDataDir, "npm", "node_modules", "opencode-ai", "bin", "opencode.exe");
+
+    fs.mkdirSync(emptyHome, { recursive: true });
+    fs.mkdirSync(path.dirname(npmExe), { recursive: true });
+    fs.writeFileSync(path.join(npmDir, "opencode.cmd"), "@echo off\n", "utf8");
+    fs.writeFileSync(npmExe, "", "utf8");
+
+    assert.equal(
+      resolveOpencodeBin({ env: { OPENCODE_BIN: "/custom/opencode" }, home: emptyHome, isWin: true }),
+      "/custom/opencode",
+    );
+
+    assert.equal(
+      resolveOpencodeBin({
+        env: { PATH: npmDir },
+        home: emptyHome,
+        execPath: path.join(tmp, "node.exe"),
+        isWin: true,
+      }),
+      npmExe,
+    );
+
+    fs.mkdirSync(path.dirname(appDataExe), { recursive: true });
+    fs.writeFileSync(appDataExe, "", "utf8");
+    assert.equal(
+      resolveOpencodeBin({
+        env: { PATH: "", APPDATA: appDataDir },
+        home: emptyHome,
+        execPath: path.join(tmp, "node.exe"),
+        isWin: true,
+      }),
+      appDataExe,
+    );
+
+    assert.equal(
+      resolveOpencodeBin({
+        env: { PATH: "" },
+        home: emptyHome,
+        execPath: path.join(tmp, "node.exe"),
+        isWin: true,
+      }),
+      "opencode",
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 async function withBundleClient(bundleFile, fn) {
@@ -142,4 +197,26 @@ test("setup.mjs --doctor runs cleanly and rejects unknown flags", () => {
   });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /Unknown option/);
+
+  if (process.platform === "win32") {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ext-doc-"));
+    try {
+      const npmDir = path.join(tmp, "npm");
+      const exePath = path.join(npmDir, "node_modules", "opencode-ai", "bin", "opencode.exe");
+      fs.mkdirSync(path.dirname(exePath), { recursive: true });
+      fs.writeFileSync(path.join(npmDir, "opencode.cmd"), "@echo off\n", "utf8");
+      fs.writeFileSync(exePath, "", "utf8");
+
+      const winDoc = spawnSync(process.execPath, [path.join(ROOT, "scripts", "setup.mjs"), "--doctor"], {
+        encoding: "utf8",
+        shell: false,
+        windowsHide: true,
+        env: { ...process.env, OPENCODE_BIN: "", PATH: npmDir, APPDATA: tmp },
+      });
+      assert.equal(winDoc.status, 0, winDoc.stdout + winDoc.stderr);
+      assert.ok(winDoc.stdout.includes(`OpenCode CLI found: ${exePath}`), winDoc.stdout);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
 });

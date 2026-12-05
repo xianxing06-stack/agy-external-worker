@@ -30,8 +30,8 @@ export const makeErrorResult = (logPath, summary) => ({
   log_path: logPath,
 });
 
-export function resolveFromPath(candidates) {
-  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+export function resolveFromPath(candidates, pathEnv = process.env.PATH) {
+  const dirs = (pathEnv || "").split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     for (const name of candidates) {
       const full = path.join(dir, name);
