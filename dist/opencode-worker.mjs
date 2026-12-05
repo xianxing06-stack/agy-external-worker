@@ -21595,8 +21595,8 @@ var makeErrorResult = (logPath, summary) => ({
   summary,
   log_path: logPath
 });
-function resolveFromPath(candidates) {
-  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+function resolveFromPath(candidates, pathEnv = process.env.PATH) {
+  const dirs = (pathEnv || "").split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     for (const name of candidates) {
       const full = path.join(dir, name);
@@ -21697,14 +21697,32 @@ var TASK_FILE = ".opencode-task.md";
 var LOG_FILE = ".opencode-worker.log";
 var INTERNAL_FILES = /* @__PURE__ */ new Set([TASK_FILE, LOG_FILE]);
 var OPENCODE_AGENT = process.env.OPENCODE_AGENT || "build";
-function resolveOpencodeBin() {
-  if (process.env.OPENCODE_BIN) return process.env.OPENCODE_BIN;
-  const home = os.homedir();
-  const candidates = IS_WIN ? [path2.join(home, ".local", "bin", "opencode.exe"), path2.join(home, ".opencode", "bin", "opencode.exe")] : [path2.join(home, ".local", "bin", "opencode"), path2.join(home, ".opencode", "bin", "opencode")];
+function resolveOpencodeBin({
+  env = process.env,
+  home = os.homedir(),
+  execPath = process.execPath,
+  isWin = IS_WIN
+} = {}) {
+  if (env.OPENCODE_BIN) return env.OPENCODE_BIN;
+  const candidates = isWin ? [path2.join(home, ".local", "bin", "opencode.exe"), path2.join(home, ".opencode", "bin", "opencode.exe")] : [path2.join(home, ".local", "bin", "opencode"), path2.join(home, ".opencode", "bin", "opencode")];
   for (const c of candidates) {
     if (fs2.existsSync(c)) return c;
   }
-  return resolveFromPath(IS_WIN ? ["opencode.exe"] : ["opencode"]) || "opencode";
+  const fromPath = resolveFromPath(isWin ? ["opencode.exe"] : ["opencode"], env.PATH);
+  if (fromPath) return fromPath;
+  if (isWin) {
+    const relExe = path2.join("node_modules", "opencode-ai", "bin", "opencode.exe");
+    const ocCmd = resolveFromPath(["opencode.cmd"], env.PATH);
+    const npmCandidates = [
+      ...ocCmd ? [path2.join(path2.dirname(ocCmd), relExe)] : [],
+      ...env.APPDATA ? [path2.join(env.APPDATA, "npm", relExe)] : [],
+      path2.join(path2.dirname(execPath), relExe)
+    ];
+    for (const c of npmCandidates) {
+      if (fs2.existsSync(c)) return c;
+    }
+  }
+  return "opencode";
 }
 function parseOpencodeOutput(stdout, stderr = "") {
   let sessionId = null;

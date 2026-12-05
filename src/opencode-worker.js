@@ -26,16 +26,36 @@ const LOG_FILE = ".opencode-worker.log";
 const INTERNAL_FILES = new Set([TASK_FILE, LOG_FILE]);
 const OPENCODE_AGENT = process.env.OPENCODE_AGENT || "build";
 
-export function resolveOpencodeBin() {
-  if (process.env.OPENCODE_BIN) return process.env.OPENCODE_BIN;
-  const home = os.homedir();
-  const candidates = IS_WIN
+export function resolveOpencodeBin({
+  env = process.env,
+  home = os.homedir(),
+  execPath = process.execPath,
+  isWin = IS_WIN,
+} = {}) {
+  if (env.OPENCODE_BIN) return env.OPENCODE_BIN;
+  const candidates = isWin
     ? [path.join(home, ".local", "bin", "opencode.exe"), path.join(home, ".opencode", "bin", "opencode.exe")]
     : [path.join(home, ".local", "bin", "opencode"), path.join(home, ".opencode", "bin", "opencode")];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  return resolveFromPath(IS_WIN ? ["opencode.exe"] : ["opencode"]) || "opencode";
+
+  const fromPath = resolveFromPath(isWin ? ["opencode.exe"] : ["opencode"], env.PATH);
+  if (fromPath) return fromPath;
+
+  if (isWin) {
+    const relExe = path.join("node_modules", "opencode-ai", "bin", "opencode.exe");
+    const ocCmd = resolveFromPath(["opencode.cmd"], env.PATH);
+    const npmCandidates = [
+      ...(ocCmd ? [path.join(path.dirname(ocCmd), relExe)] : []),
+      ...(env.APPDATA ? [path.join(env.APPDATA, "npm", relExe)] : []),
+      path.join(path.dirname(execPath), relExe),
+    ];
+    for (const c of npmCandidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return "opencode";
 }
 
 export function parseOpencodeOutput(stdout, stderr = "") {
