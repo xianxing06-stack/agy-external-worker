@@ -7238,12 +7238,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs3, exportName) {
+    function addFormats(ajv, list, fs2, exportName) {
       var _a;
       var _b;
       (_a = (_b = ajv.opts.code).formats) !== null && _a !== void 0 ? _a : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs3[f]);
+        ajv.addFormat(f, fs2[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -21561,7 +21561,6 @@ var StdioServerTransport = class {
 };
 
 // src/dsh-worker.js
-import fs2 from "node:fs";
 import fsp2 from "node:fs/promises";
 import os from "node:os";
 import path2 from "node:path";
@@ -21569,13 +21568,30 @@ import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/shared.js
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 var IS_WIN = process.platform === "win32";
 var SUMMARY_MAX = 1500;
+var DEFAULT_MAX_LOG_BYTES = 5 * 1024 * 1024;
+var MAX_MEM_BYTES = 2 * 1024 * 1024;
+var INTERNAL_FILE_RE = /^\.(?:dsh|opencode)-(?:task(?:-[a-f0-9]+)?\.md|model-patch(?:-[a-f0-9]+)?\.yml|worker\.log(?:\.\d+)?)$/;
+var activeWorkdirs = /* @__PURE__ */ new Set();
 var dirKey = (dir) => IS_WIN ? dir.toLowerCase() : dir;
+var makeTaskId = () => crypto.randomUUID().slice(0, 8);
+var asText = (obj) => ({ content: [{ type: "text", text: JSON.stringify(obj, null, 2) }] });
+var nonEmpty = (desc) => external_exports.string().trim().min(1).describe(desc);
+var optionalNonEmpty = (desc) => external_exports.string().trim().min(1).optional().describe(desc);
+var timeoutSchema = external_exports.number().int().positive().max(3600).default(300).describe("Timeout in seconds (default 300)");
+function isRegularFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
 function isEntrypoint(metaUrl) {
   if (!process.argv[1]) return false;
   try {
@@ -21584,15 +21600,41 @@ function isEntrypoint(metaUrl) {
     return dirKey(path.resolve(process.argv[1])) === dirKey(fileURLToPath(metaUrl));
   }
 }
-var asText = (obj) => ({ content: [{ type: "text", text: JSON.stringify(obj, null, 2) }] });
-var nonEmpty = (desc) => external_exports.string().trim().min(1).describe(desc);
-var optionalNonEmpty = (desc) => external_exports.string().trim().min(1).optional().describe(desc);
-var timeoutSchema = external_exports.number().int().positive().max(3600).default(300).describe("Timeout in seconds (default 300)");
-var makeErrorResult = (logPath, summary) => ({
+function isInternalWorkerFile(relPath) {
+  const base = path.basename(relPath.replace(/^"+|"+$/g, "").trim());
+  return INTERNAL_FILE_RE.test(base);
+}
+function tryAcquireWorkdir(dir) {
+  const key = dirKey(dir);
+  if (activeWorkdirs.has(key)) return false;
+  activeWorkdirs.add(key);
+  return true;
+}
+function releaseWorkdir(dir) {
+  activeWorkdirs.delete(dirKey(dir));
+}
+function getMaxLogBytes() {
+  const n = Number(process.env.WORKER_LOG_MAX_BYTES);
+  return Number.isFinite(n) && n >= 1024 ? Math.floor(n) : DEFAULT_MAX_LOG_BYTES;
+}
+function classifyError(text = "") {
+  const s = String(text);
+  if (/rate[\s_-]*limit|too many requests|\b429\b/i.test(s)) return "rate_limit";
+  if (/quota|insufficient[\s_-]*balance|credit|billing|\b402\b/i.test(s)) return "quota";
+  if (/missing[\s_-]*credential|unauthori[sz]ed|invalid[\s_-]*api[\s_-]*key|forbidden|auth(?:entication)?[\s_-]*(?:failed|error|required)|\b401\b|\b403\b/i.test(s)) {
+    return "auth";
+  }
+  if (/region|hosted outside|country|geo[\s_-]*block|select global/i.test(s)) return "region";
+  if (/enoent|not found|does not exist/i.test(s)) return "not_found";
+  return "cli_error";
+}
+var makeErrorResult = (logPath, summary, errorType = "cli_error") => ({
   status: "error",
+  error_type: errorType,
   exit_code: null,
   session_id: null,
   changed_files: [],
+  diff_stat: "",
   summary,
   log_path: logPath
 });
@@ -21601,27 +21643,65 @@ function resolveFromPath(candidates) {
   for (const dir of dirs) {
     for (const name of candidates) {
       const full = path.join(dir, name);
-      if (fs.existsSync(full)) return full;
+      if (isRegularFile(full)) return full;
     }
   }
   return null;
 }
+function quoteCmdArg(arg) {
+  const s = String(arg);
+  if (!/[\s"&|<>^()%!]/.test(s) && s.length > 0) return s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+function prepareSpawn(bin, args) {
+  if (IS_WIN && /\.(?:cmd|bat)$/i.test(bin)) {
+    const cmdLine = `"${[bin, ...args].map(quoteCmdArg).join(" ")}"`;
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      spawnArgs: ["/d", "/s", "/c", cmdLine],
+      verbatim: true
+    };
+  }
+  return { command: bin, spawnArgs: args, verbatim: false };
+}
 function killTree(child) {
-  if (IS_WIN && child.pid) {
+  if (!child?.pid) {
+    try {
+      child?.kill("SIGKILL");
+    } catch {
+    }
+    return;
+  }
+  if (IS_WIN) {
     spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
       shell: false,
       windowsHide: true,
       stdio: "ignore"
-    }).on("error", () => child.kill("SIGKILL"));
+    }).on("error", () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    });
     return;
   }
-  child.kill("SIGTERM");
-  setTimeout(() => child.kill("SIGKILL"), 2e3).unref();
+  const sendGroup = (sig) => {
+    try {
+      process.kill(-child.pid, sig);
+    } catch {
+      try {
+        child.kill(sig);
+      } catch {
+      }
+    }
+  };
+  sendGroup("SIGTERM");
+  setTimeout(() => sendGroup("SIGKILL"), 2e3).unref();
 }
-function gitStatus(cwd, ignoreSet) {
+function runGit(cwd, args) {
   return new Promise((resolve) => {
     let out = "";
-    const p = spawn("git", ["-c", "core.quotepath=false", "status", "--short"], {
+    const p = spawn("git", ["-c", "core.quotepath=false", ...args], {
       cwd,
       shell: false,
       windowsHide: true,
@@ -21629,28 +21709,87 @@ function gitStatus(cwd, ignoreSet) {
     });
     p.stdout.setEncoding("utf8");
     p.stdout.on("data", (d) => out += d);
-    p.on("error", () => resolve([]));
-    p.on(
-      "close",
-      (code) => resolve(code === 0 ? out.split(/\r?\n/).filter((l) => l.trim() && !ignoreSet.has(l.slice(3).trim())) : [])
-    );
+    p.on("error", () => resolve(null));
+    p.on("close", (code) => resolve(code === 0 ? out : null));
   });
 }
-async function spawnLogged({ bin, args, cwd, logPath, header, timeoutSec }) {
+async function gitStatus(cwd) {
+  const out = await runGit(cwd, ["status", "--short"]);
+  if (out === null) return [];
+  return out.split(/\r?\n/).filter((l) => l.trim() && !isInternalWorkerFile(l.slice(3)));
+}
+async function gitDiffStat(cwd) {
+  const out = await runGit(cwd, ["diff", "--stat"]);
+  return out ? out.trim() : "";
+}
+async function rotateLogIfNeeded(logPath, maxBytes) {
+  const stat = await fsp.stat(logPath).catch(() => null);
+  if (stat && stat.size >= maxBytes) {
+    const backup = `${logPath}.1`;
+    await fsp.rm(backup, { force: true }).catch(() => {
+    });
+    await fsp.rename(logPath, backup).catch(() => {
+    });
+  }
+}
+function appendBounded(buf, chunk) {
+  const next = buf + chunk;
+  return next.length > MAX_MEM_BYTES ? next.slice(-MAX_MEM_BYTES) : next;
+}
+async function spawnLogged({ bin, args, cwd, logPath, header, timeoutSec, extra, progressLabel = "worker" }) {
+  const maxLogBytes = getMaxLogBytes();
+  await rotateLogIfNeeded(logPath, maxLogBytes);
   let stdout = "";
   let stderr = "";
   let timedOut = false;
+  let aborted2 = false;
   let spawnError = null;
   let exitCode = null;
-  const logStream = fs.createWriteStream(logPath, { encoding: "utf8" });
-  try {
-    logStream.write(`${header}
+  let writtenBytes = (await fsp.stat(logPath).catch(() => null))?.size || 0;
+  let truncatedLogged = false;
+  const logStream = fs.createWriteStream(logPath, { flags: "a", encoding: "utf8" });
+  const writeLog = (text) => {
+    if (truncatedLogged) return;
+    const bytes = Buffer.byteLength(text, "utf8");
+    if (writtenBytes + bytes > maxLogBytes) {
+      const remain = Math.max(0, maxLogBytes - writtenBytes);
+      if (remain > 0) logStream.write(Buffer.from(text, "utf8").subarray(0, remain).toString("utf8").replace(/\uFFFD+$/, ""));
+      logStream.write(`
+[log truncated at ${maxLogBytes} bytes]
 `);
+      writtenBytes = maxLogBytes;
+      truncatedLogged = true;
+      return;
+    }
+    logStream.write(text);
+    writtenBytes += bytes;
+  };
+  const progressToken = extra?._meta?.progressToken;
+  let progressTick = 0;
+  const sendProgress = (message) => {
+    if (progressToken === void 0 || typeof extra?.sendNotification !== "function") return;
+    progressTick += 1;
+    Promise.resolve(
+      extra.sendNotification({
+        method: "notifications/progress",
+        params: { progressToken, progress: progressTick, message }
+      })
+    ).catch(() => {
+    });
+  };
+  const { command, spawnArgs, verbatim } = prepareSpawn(bin, args);
+  const startedAt = Date.now();
+  try {
+    writeLog(`${header}
+`);
+    sendProgress(`Starting ${progressLabel} in ${cwd}`);
     exitCode = await new Promise((resolve) => {
-      const child = spawn(bin, args, {
+      const child = spawn(command, spawnArgs, {
         cwd,
         shell: false,
         windowsHide: true,
+        windowsVerbatimArguments: verbatim,
+        detached: !IS_WIN,
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8", PYTHONIOENCODING: "utf-8", NO_COLOR: "1" }
       });
@@ -21658,30 +21797,74 @@ async function spawnLogged({ bin, args, cwd, logPath, header, timeoutSec }) {
         timedOut = true;
         killTree(child);
       }, timeoutSec * 1e3);
+      const heartbeat = progressToken !== void 0 ? setInterval(() => sendProgress(`${progressLabel} running (${Math.round((Date.now() - startedAt) / 1e3)}s elapsed)`), 5e3) : null;
+      heartbeat?.unref?.();
+      const onAbort = () => {
+        aborted2 = true;
+        killTree(child);
+      };
+      if (extra?.signal) {
+        if (extra.signal.aborted) onAbort();
+        else extra.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (heartbeat) clearInterval(heartbeat);
+        extra?.signal?.removeEventListener?.("abort", onAbort);
+      };
       child.stdout.setEncoding("utf8");
       child.stderr.setEncoding("utf8");
       child.stdout.on("data", (t) => {
-        stdout += t;
-        logStream.write(t);
+        stdout = appendBounded(stdout, t);
+        writeLog(t);
       });
       child.stderr.on("data", (t) => {
-        stderr += t;
-        logStream.write(t);
+        stderr = appendBounded(stderr, t);
+        writeLog(t);
       });
       child.on("error", (e) => {
         spawnError = e;
-        clearTimeout(timer);
+        cleanup();
         resolve(null);
       });
       child.on("close", (code) => {
-        clearTimeout(timer);
+        cleanup();
         resolve(code);
       });
     });
+    sendProgress(`Finished ${progressLabel} (exit=${exitCode ?? "null"})`);
   } finally {
     await new Promise((r) => logStream.end(r));
   }
-  return { stdout, stderr, timedOut, spawnError, exitCode };
+  return { stdout, stderr, timedOut, aborted: aborted2, spawnError, exitCode };
+}
+async function buildWorkerResult({ run, parsed, sessionId, dir, logPath, timeoutSec, spawnFailureMessage }) {
+  let status = "success";
+  let errorType = null;
+  if (run.timedOut) {
+    status = "timeout";
+    errorType = "timeout";
+  } else if (run.aborted) {
+    status = "error";
+    errorType = "aborted";
+  } else if (run.spawnError) {
+    status = "error";
+    errorType = run.spawnError.code === "ENOENT" ? "not_found" : "spawn_error";
+  } else if (run.exitCode !== 0 || parsed.hasError) {
+    status = "error";
+    errorType = classifyError(parsed.errorMessages.join("\n") || parsed.summary || run.stderr);
+  }
+  const [changedFiles, diffStat] = await Promise.all([gitStatus(dir), gitDiffStat(dir)]);
+  return {
+    status,
+    error_type: errorType,
+    exit_code: run.exitCode,
+    session_id: sessionId,
+    changed_files: changedFiles,
+    diff_stat: diffStat,
+    summary: run.spawnError ? spawnFailureMessage : run.timedOut && !parsed.summary ? `Timed out after ${timeoutSec}s. Check ${logPath} for details.` : parsed.summary,
+    log_path: logPath
+  };
 }
 async function readLogTail(workdir, logFile, tailLines) {
   const logPath = path.join(path.resolve(workdir), logFile);
@@ -21695,12 +21878,11 @@ async function readLogTail(workdir, logFile, tailLines) {
 
 // src/dsh-worker.js
 var __dirname = path2.dirname(fileURLToPath2(import.meta.url));
-var TASK_FILE = ".dsh-task.md";
 var LOG_FILE = ".dsh-worker.log";
-var PATCH_FILE = ".dsh-model-patch.yml";
-var INTERNAL_FILES = /* @__PURE__ */ new Set([TASK_FILE, LOG_FILE, PATCH_FILE]);
 var DSH_PROFILE = process.env.DSH_PROFILE || "headless";
 var lastSessions = /* @__PURE__ */ new Map();
+var permissionModeSchema = external_exports.enum(["read-only", "workspace-write", "danger-full-access"]).default("workspace-write").describe("DSH permission preset (default 'workspace-write'; use 'read-only' for inspection tasks)");
+var approvalPolicySchema = external_exports.enum(["never", "ask"]).default("never").describe("DSH approval policy (default 'never' for non-interactive runs)");
 function resolveDshInvocation() {
   if (process.env.DSH_BIN) {
     const envBin = process.env.DSH_BIN;
@@ -21723,17 +21905,16 @@ function resolveDshInvocation() {
     ]
   ];
   for (const jsPath of jsCandidates) {
-    if (fs2.existsSync(jsPath)) return { bin: process.execPath, prefixArgs: [jsPath], display: jsPath };
+    if (isRegularFile(jsPath)) return { bin: process.execPath, prefixArgs: [jsPath], display: jsPath };
   }
-  if (!IS_WIN) {
-    const binPath = resolveFromPath(["dsh"]);
-    if (binPath) return { bin: binPath, prefixArgs: [], display: binPath };
-  }
+  const binPath = resolveFromPath(IS_WIN ? ["dsh.exe", "dsh.cmd", "dsh.bat"] : ["dsh"]);
+  if (binPath) return { bin: binPath, prefixArgs: [], display: binPath };
   return null;
 }
 function parseDshOutput(stdout, stderr = "") {
   let sessionId = null;
   let finalText = null;
+  let hasError = false;
   const texts = [];
   const errors = [];
   for (const line of stdout.split(/\r?\n/)) {
@@ -21743,18 +21924,23 @@ function parseDshOutput(stdout, stderr = "") {
       if (typeof obj.sessionId === "string" && obj.sessionId) sessionId = obj.sessionId;
       if (obj.type === "final") {
         if (typeof obj.text === "string" && obj.text.trim()) finalText = obj.text;
-        if (obj.reason?.kind === "error" && obj.reason?.error?.message) errors.push(obj.reason.error.message);
+        if (obj.reason?.kind === "error") {
+          hasError = true;
+          const msg = obj.reason?.error?.message || obj.reason?.error?.code || "DSH turn ended with error";
+          errors.push(String(msg));
+        }
       } else if (obj.type === "text" && typeof obj.text === "string" && obj.text.trim()) {
         texts.push(obj.text);
-      } else if (obj.type === "error" && typeof obj.message === "string") {
-        errors.push(obj.message);
+      } else if (obj.type === "error") {
+        hasError = true;
+        errors.push(typeof obj.message === "string" ? obj.message : JSON.stringify(obj.error ?? obj));
       }
     } catch {
     }
   }
   const raw = finalText || (texts.length ? texts.join("\n") : errors.length ? errors.join("\n") : `${stdout}
 ${stderr}`.trim());
-  return { sessionId, summary: raw.slice(-SUMMARY_MAX) };
+  return { sessionId, summary: raw.slice(-SUMMARY_MAX), hasError, errorMessages: errors };
 }
 function buildModelPatchYaml(modelSpec) {
   const idx = modelSpec.indexOf("/");
@@ -21762,79 +21948,111 @@ function buildModelPatchYaml(modelSpec) {
   const cfgLines = hasProvider ? [`    provider: ${JSON.stringify(modelSpec.slice(0, idx))}`, `    model: ${JSON.stringify(modelSpec.slice(idx + 1))}`] : [`    model: ${JSON.stringify(modelSpec.replace(/^\/+|\/+$/g, ""))}`];
   return ["- id: agent-default-model", '  name: "@deepseek-ai/dsh-agent-default-model"', "  config:", ...cfgLines, ""].join("\n");
 }
-async function runDsh({ workdir, taskContent, prompt, model, sessionId, isRework, timeoutSec }) {
+async function runDsh({
+  workdir,
+  taskContent,
+  promptTemplate,
+  model,
+  sessionId,
+  isRework,
+  permissionMode,
+  approvalPolicy,
+  timeoutSec,
+  extra
+}) {
   const dir = path2.resolve(workdir);
   const logPath = path2.join(dir, LOG_FILE);
   if (!(await fsp2.stat(dir).catch(() => null))?.isDirectory()) {
-    return makeErrorResult(logPath, `Invalid workdir (missing or not a directory): ${dir}`);
+    return makeErrorResult(logPath, `Invalid workdir (missing or not a directory): ${dir}`, "not_found");
   }
   const inv = resolveDshInvocation();
   if (!inv) {
     return makeErrorResult(
       logPath,
-      'DSH CLI (@deepseek-ai/dsh) not found. Install with "npm install -g @deepseek-ai/dsh" (Node >= 24.9) or set DSH_BIN, or fall back to opencode_dispatch.'
+      'DSH CLI (@deepseek-ai/dsh) not found. Install with "npm install -g @deepseek-ai/dsh" (Node >= 24.9) or set DSH_BIN, or fall back to opencode_dispatch.',
+      "not_found"
     );
   }
-  let resumeId = sessionId;
-  if (isRework && !resumeId) {
-    resumeId = lastSessions.get(dirKey(dir)) ?? parseDshOutput(await fsp2.readFile(logPath, "utf8").catch(() => "")).sessionId;
-    if (!resumeId) {
-      return makeErrorResult(logPath, `No previous DSH session found for ${dir}. Run dsh_dispatch first or pass session_id.`);
-    }
+  if (!tryAcquireWorkdir(dir)) {
+    return makeErrorResult(
+      logPath,
+      `Another worker task is already running in ${dir}. Wait for it to finish or use a separate git worktree.`,
+      "busy"
+    );
   }
-  const taskFile = path2.join(dir, TASK_FILE);
-  const patchFile = path2.join(dir, PATCH_FILE);
-  const cliArgs = ["--profile", DSH_PROFILE];
-  if (model) cliArgs.push("--patch", patchFile);
-  cliArgs.push("--json", "--permission-mode", "workspace-write", "--approval-policy", "never");
-  if (resumeId) cliArgs.push("--session-id", resumeId);
-  cliArgs.push(prompt);
-  let run;
+  const taskId = makeTaskId();
+  const taskName = `.dsh-task-${taskId}.md`;
+  const patchName = `.dsh-model-patch-${taskId}.yml`;
+  const taskFile = path2.join(dir, taskName);
+  const patchFile = path2.join(dir, patchName);
   try {
+    let resumeId = sessionId;
+    if (isRework && !resumeId) {
+      resumeId = lastSessions.get(dirKey(dir)) ?? parseDshOutput(await fsp2.readFile(logPath, "utf8").catch(() => "")).sessionId;
+      if (!resumeId) {
+        return makeErrorResult(logPath, `No previous DSH session found for ${dir}. Run dsh_dispatch first or pass session_id.`);
+      }
+    }
+    const effectiveModel = model || process.env.DSH_MODEL?.trim() || void 0;
+    const prompt = promptTemplate(taskName);
+    const cliArgs = ["--profile", DSH_PROFILE];
+    if (effectiveModel) cliArgs.push("--patch", patchFile);
+    cliArgs.push("--json", "--permission-mode", permissionMode, "--approval-policy", approvalPolicy);
+    if (resumeId) cliArgs.push("--session-id", resumeId);
+    cliArgs.push(prompt);
     await fsp2.writeFile(taskFile, taskContent, "utf8");
-    if (model) await fsp2.writeFile(patchFile, buildModelPatchYaml(model), "utf8");
-    run = await spawnLogged({
+    if (effectiveModel) await fsp2.writeFile(patchFile, buildModelPatchYaml(effectiveModel), "utf8");
+    const run = await spawnLogged({
       bin: inv.bin,
       args: [...inv.prefixArgs, ...cliArgs],
       cwd: dir,
       logPath,
       header: `# ${(/* @__PURE__ */ new Date()).toISOString()} dsh (${inv.display}) ${cliArgs.slice(0, -1).join(" ")}`,
-      timeoutSec
+      timeoutSec,
+      extra,
+      progressLabel: "dsh"
+    });
+    const parsed = parseDshOutput(run.stdout, run.stderr);
+    const effectiveSid = parsed.sessionId || resumeId || null;
+    if (effectiveSid) lastSessions.set(dirKey(dir), effectiveSid);
+    return buildWorkerResult({
+      run,
+      parsed,
+      sessionId: effectiveSid,
+      dir,
+      logPath,
+      timeoutSec,
+      spawnFailureMessage: run.spawnError ? `Failed to start dsh (${inv.display}): ${run.spawnError.message}` : ""
     });
   } finally {
     await fsp2.rm(taskFile, { force: true });
     await fsp2.rm(patchFile, { force: true });
+    releaseWorkdir(dir);
   }
-  const { sessionId: sid, summary } = parseDshOutput(run.stdout, run.stderr);
-  const effectiveSid = sid || resumeId || null;
-  if (effectiveSid) lastSessions.set(dirKey(dir), effectiveSid);
-  return {
-    status: run.timedOut ? "timeout" : run.exitCode === 0 && !run.spawnError ? "success" : "error",
-    exit_code: run.exitCode,
-    session_id: effectiveSid,
-    changed_files: await gitStatus(dir, INTERNAL_FILES),
-    summary: run.spawnError ? `Failed to start dsh (${inv.display}): ${run.spawnError.message}` : run.timedOut && !summary ? `Timed out after ${timeoutSec}s. Check ${logPath} for details.` : summary,
-    log_path: logPath
-  };
 }
-var server = new McpServer({ name: "dsh-worker", version: "1.0.0" });
+var server = new McpServer({ name: "dsh-worker", version: "1.1.0" });
 server.tool(
   "dsh_dispatch",
-  "Delegate a coding task to the local DeepSeek Harness (DSH) CLI worker via .dsh-task.md in workdir.",
+  "Delegate a coding task to the local DeepSeek Harness (DSH) CLI worker via a task file in workdir.",
   {
     workdir: nonEmpty("Absolute path of the project directory"),
     instructions: nonEmpty("Full task instructions (target, spec, constraints, done criteria)"),
-    model: optionalNonEmpty("Optional model override in provider/model or model format"),
+    model: optionalNonEmpty("Optional model override in provider/model or model format (defaults to DSH_MODEL env or profile)"),
+    permission_mode: permissionModeSchema,
+    approval_policy: approvalPolicySchema,
     timeout_sec: timeoutSchema
   },
-  async ({ workdir, instructions, model, timeout_sec }) => asText(
+  async ({ workdir, instructions, model, permission_mode, approval_policy, timeout_sec }, extra) => asText(
     await runDsh({
       workdir,
       taskContent: instructions,
-      prompt: `Read ${TASK_FILE} in the current working directory and execute all instructions strictly. Do not leave ${TASK_FILE} modified.`,
+      promptTemplate: (file) => `Read ${file} in the current working directory and execute all instructions strictly. Do not leave ${file} modified.`,
       model,
       isRework: false,
-      timeoutSec: timeout_sec
+      permissionMode: permission_mode,
+      approvalPolicy: approval_policy,
+      timeoutSec: timeout_sec,
+      extra
     })
   )
 );
@@ -21845,18 +22063,23 @@ server.tool(
     workdir: nonEmpty("Absolute path of the project directory"),
     feedback: nonEmpty("Review feedback or test failures to fix"),
     session_id: optionalNonEmpty("Session ID returned by dsh_dispatch"),
-    model: optionalNonEmpty("Optional model override in provider/model or model format"),
+    model: optionalNonEmpty("Optional model override in provider/model or model format (defaults to DSH_MODEL env or profile)"),
+    permission_mode: permissionModeSchema,
+    approval_policy: approvalPolicySchema,
     timeout_sec: timeoutSchema
   },
-  async ({ workdir, feedback, session_id, model, timeout_sec }) => asText(
+  async ({ workdir, feedback, session_id, model, permission_mode, approval_policy, timeout_sec }, extra) => asText(
     await runDsh({
       workdir,
       taskContent: feedback,
-      prompt: `Read ${TASK_FILE} in the current working directory and apply all rework feedback strictly. Do not leave ${TASK_FILE} modified.`,
+      promptTemplate: (file) => `Read ${file} in the current working directory and apply all rework feedback strictly. Do not leave ${file} modified.`,
       model,
       sessionId: session_id,
       isRework: true,
-      timeoutSec: timeout_sec
+      permissionMode: permission_mode,
+      approvalPolicy: approval_policy,
+      timeoutSec: timeout_sec,
+      extra
     })
   )
 );

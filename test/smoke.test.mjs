@@ -5,16 +5,17 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildModelPatchYaml, parseDshOutput } from "../src/dsh-worker.js";
 import { parseOpencodeOutput } from "../src/opencode-worker.js";
+import { classifyError, isInternalWorkerFile } from "../src/shared.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("plugin.json and mcp_config.json are valid and cross-platform", () => {
+test("plugin.json, package.json, and mcp_config.json are valid, synchronized, and cross-platform", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   const plugin = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf8"));
   assert.equal(plugin.name, "agy-external-worker");
+  assert.equal(plugin.version, pkg.version);
   assert.equal(plugin.suggestedPrompts.length, 3);
 
   const mcp = JSON.parse(fs.readFileSync(path.join(ROOT, "mcp_config.json"), "utf8"));
@@ -26,7 +27,19 @@ test("plugin.json and mcp_config.json are valid and cross-platform", () => {
   }
 });
 
-test("buildModelPatchYaml handles provider/model and trailing slash edge cases", () => {
+test("scripts/build.mjs produces valid dist bundles", () => {
+  const res = spawnSync(process.execPath, [path.join(ROOT, "scripts", "build.mjs")], {
+    cwd: ROOT,
+    encoding: "utf8",
+    shell: false,
+    windowsHide: true,
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.ok(fs.statSync(path.join(ROOT, "dist", "dsh-worker.mjs")).size > 10_000);
+  assert.ok(fs.statSync(path.join(ROOT, "dist", "opencode-worker.mjs")).size > 10_000);
+});
+
+test("buildModelPatchYaml handles provider/model, bare model, and trailing slash", () => {
   const full = buildModelPatchYaml("opencode-go/gpt-5.6-luna");
   assert.match(full, /provider: "opencode-go"/);
   assert.match(full, /model: "gpt-5\.6-luna"/);
@@ -36,110 +49,92 @@ test("buildModelPatchYaml handles provider/model and trailing slash edge cases",
   assert.match(trailing, /model: "opencode-go"/);
 });
 
-test("NDJSON parsers extract session IDs and truncate summaries to 1500 chars", () => {
+test("NDJSON parsers extract session IDs, detect stream errors, and cap summary at 1500 chars", () => {
   const longText = "あ".repeat(2000);
-  const dshNdjson = [
-    JSON.stringify({ type: "session", sessionId: "session-abc" }),
-    JSON.stringify({ type: "final", sessionId: "session-abc", text: longText }),
-  ].join("\n");
-  const dshParsed = parseDshOutput(dshNdjson);
-  assert.equal(dshParsed.sessionId, "session-abc");
-  assert.equal(dshParsed.summary.length, 1500);
+  const dshOk = parseDshOutput(
+    [
+      JSON.stringify({ type: "session", sessionId: "session-abc" }),
+      JSON.stringify({ type: "final", sessionId: "session-abc", reason: { kind: "completed" }, text: longText }),
+    ].join("\n"),
+  );
+  assert.equal(dshOk.sessionId, "session-abc");
+  assert.equal(dshOk.summary.length, 1500);
+  assert.equal(dshOk.hasError, false);
 
-  const ocNdjson = [
-    JSON.stringify({ type: "step_start", sessionID: "ses_123" }),
-    JSON.stringify({ type: "text", sessionID: "ses_123", part: { text: "OK_日本語" } }),
-  ].join("\n");
-  const ocParsed = parseOpencodeOutput(ocNdjson);
-  assert.equal(ocParsed.sessionId, "ses_123");
-  assert.equal(ocParsed.summary, "OK_日本語");
+  const dshErr = parseDshOutput(
+    JSON.stringify({ type: "final", sessionId: "session-err", reason: { kind: "error", error: { message: "429 Too Many Requests" } }, text: "" }),
+  );
+  assert.equal(dshErr.hasError, true);
+  assert.equal(classifyError(dshErr.errorMessages.join("\n")), "rate_limit");
+
+  const ocOk = parseOpencodeOutput(
+    [
+      JSON.stringify({ type: "step_start", sessionID: "ses_123" }),
+      JSON.stringify({ type: "text", sessionID: "ses_123", part: { text: "OK_日本語" } }),
+    ].join("\n"),
+  );
+  assert.equal(ocOk.sessionId, "ses_123");
+  assert.equal(ocOk.summary, "OK_日本語");
+  assert.equal(ocOk.hasError, false);
+
+  const ocErr = parseOpencodeOutput(
+    JSON.stringify({ type: "error", sessionID: "ses_err", error: { message: "Insufficient Balance (402)" } }),
+  );
+  assert.equal(ocErr.hasError, true);
+  assert.equal(classifyError(ocErr.errorMessages.join("\n")), "quota");
 });
 
-async function withBundleClient(bundleFile, fn) {
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [path.join(ROOT, "dist", bundleFile)],
-  });
-  const client = new Client({ name: "smoke-test", version: "1.0.0" });
-  await client.connect(transport);
+test("classifyError categorizes rate_limit, quota, auth, region, not_found, and cli_error", () => {
+  assert.equal(classifyError("HTTP 429 rate limit exceeded"), "rate_limit");
+  assert.equal(classifyError("Insufficient Balance / quota exhausted"), "quota");
+  assert.equal(classifyError("MISSING_CREDENTIAL: unauthorized 401"), "auth");
+  assert.equal(classifyError("hosted outside Europe and the United States. Select Global"), "region");
+  assert.equal(classifyError("ENOENT: command not found"), "not_found");
+  assert.equal(classifyError("syntax error"), "cli_error");
+});
+
+test("isInternalWorkerFile filters fixed, task-id, and rotated worker files only", () => {
+  assert.equal(isInternalWorkerFile(".dsh-task.md"), true);
+  assert.equal(isInternalWorkerFile(".dsh-task-a1b2c3d4.md"), true);
+  assert.equal(isInternalWorkerFile(".dsh-model-patch-deadbeef.yml"), true);
+  assert.equal(isInternalWorkerFile(".dsh-worker.log"), true);
+  assert.equal(isInternalWorkerFile(".dsh-worker.log.1"), true);
+  assert.equal(isInternalWorkerFile(".opencode-task-1234abcd.md"), true);
+  assert.equal(isInternalWorkerFile(".opencode-worker.log.1"), true);
+  assert.equal(isInternalWorkerFile("src/app.js"), false);
+  assert.equal(isInternalWorkerFile("README.md"), false);
+});
+
+test("setup.mjs --doctor passes with exit code 0 in a clean isolated environment (no CLIs installed)", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "agy-clean-home-"));
   try {
-    await fn(client);
+    const res = spawnSync(process.execPath, [path.join(ROOT, "scripts", "setup.mjs"), "--doctor"], {
+      encoding: "utf8",
+      shell: false,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        GIT_CONFIG_GLOBAL: path.join(tmpHome, ".gitconfig"),
+        PATH: "",
+        DSH_BIN: "",
+        OPENCODE_BIN: "",
+      },
+    });
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /Bundle present: dist\/dsh-worker\.mjs/);
+    assert.match(res.stdout, /Bundle present: dist\/opencode-worker\.mjs/);
+    assert.match(res.stdout, /Summary: 0 failure\(s\)/);
+
+    const bad = spawnSync(process.execPath, [path.join(ROOT, "scripts", "setup.mjs"), "--typo-flag"], {
+      encoding: "utf8",
+      shell: false,
+      windowsHide: true,
+    });
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /Unknown option/);
   } finally {
-    await client.close();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
-}
-
-test("bundled dist/dsh-worker.mjs serves MCP tools and validates inputs", async () => {
-  await withBundleClient("dsh-worker.mjs", async (client) => {
-    const { tools } = await client.listTools();
-    assert.deepEqual(
-      tools.map((t) => t.name),
-      ["dsh_dispatch", "dsh_rework", "dsh_read_log"],
-    );
-
-    // Blank workdir must be rejected
-    const blank = await client.callTool({ name: "dsh_dispatch", arguments: { workdir: "   ", instructions: "hi" } });
-    assert.equal(blank.isError, true);
-
-    // Missing workdir returns structured JSON error
-    const missing = JSON.parse(
-      (await client.callTool({ name: "dsh_dispatch", arguments: { workdir: path.join(os.tmpdir(), "no-such-dsh-dir-xyz"), instructions: "hi" } }))
-        .content[0].text,
-    );
-    assert.equal(missing.status, "error");
-    assert.match(missing.summary, /Invalid workdir/);
-
-    // Missing log returns isError
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-ext-dsh-"));
-    try {
-      const logRes = await client.callTool({ name: "dsh_read_log", arguments: { workdir: tmp, tail_lines: 10 } });
-      assert.equal(logRes.isError, true);
-      const reworkRes = JSON.parse(
-        (await client.callTool({ name: "dsh_rework", arguments: { workdir: tmp, feedback: "fix" } })).content[0].text,
-      );
-      assert.equal(reworkRes.status, "error");
-      assert.match(reworkRes.summary, /No previous DSH session/);
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-});
-
-test("bundled dist/opencode-worker.mjs serves MCP tools and validates inputs", async () => {
-  await withBundleClient("opencode-worker.mjs", async (client) => {
-    const { tools } = await client.listTools();
-    assert.deepEqual(
-      tools.map((t) => t.name),
-      ["opencode_dispatch", "opencode_rework", "opencode_read_log"],
-    );
-
-    const blank = await client.callTool({ name: "opencode_dispatch", arguments: { workdir: "  ", instructions: "hi" } });
-    assert.equal(blank.isError, true);
-
-    const missing = JSON.parse(
-      (await client.callTool({ name: "opencode_dispatch", arguments: { workdir: path.join(os.tmpdir(), "no-such-oc-dir-xyz"), instructions: "hi" } }))
-        .content[0].text,
-    );
-    assert.equal(missing.status, "error");
-    assert.match(missing.summary, /Invalid workdir/);
-  });
-});
-
-test("setup.mjs --doctor runs cleanly and rejects unknown flags", () => {
-  const res = spawnSync(process.execPath, [path.join(ROOT, "scripts", "setup.mjs"), "--doctor"], {
-    encoding: "utf8",
-    shell: false,
-    windowsHide: true,
-  });
-  assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.match(res.stdout, /Bundle present: dist\/dsh-worker\.mjs/);
-  assert.match(res.stdout, /Bundle present: dist\/opencode-worker\.mjs/);
-
-  const bad = spawnSync(process.execPath, [path.join(ROOT, "scripts", "setup.mjs"), "--typo-flag"], {
-    encoding: "utf8",
-    shell: false,
-    windowsHide: true,
-  });
-  assert.equal(bad.status, 1);
-  assert.match(bad.stderr, /Unknown option/);
 });

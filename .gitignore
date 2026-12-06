@@ -1,9 +1,9 @@
 node_modules/
-.dsh-task.md
-.dsh-worker.log
-.dsh-model-patch.yml
-.opencode-task.md
-.opencode-worker.log
+.dsh-task*.md
+.dsh-worker.log*
+.dsh-model-patch*.yml
+.opencode-task*.md
+.opencode-worker.log*
 *.bak
 .DS_Store
 Thumbs.db
